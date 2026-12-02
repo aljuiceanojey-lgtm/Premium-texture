@@ -1,8 +1,11 @@
-name: Build 2D Tools Mod
+name: Build Flat Tools Mod
 
 on:
-  workflow_dispatch:
   push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -20,62 +23,67 @@ jobs:
         with:
           gradle-version: "9.2.1"
 
-      - name: Create mod files
+      - name: Generate Fabric mod
         shell: bash
         run: |
-          python3 <<'PY'
-          import json
+          python3 - <<'PY'
           import re
           import time
           import urllib.request
           import xml.etree.ElementTree as ET
           from pathlib import Path
 
-          def latest(path, pattern):
+          def latest_version(path, pattern):
               url = f"https://maven.fabricmc.net/{path}/maven-metadata.xml"
 
               for attempt in range(5):
                   try:
-                      with urllib.request.urlopen(url, timeout=30) as response:
-                          root = ET.fromstring(response.read())
+                      request = urllib.request.Request(
+                          url,
+                          headers={"User-Agent": "GitHub-Actions"}
+                      )
+                      with urllib.request.urlopen(request, timeout=45) as response:
+                          metadata = ET.fromstring(response.read())
 
-                      found = [
+                      matches = [
                           entry.text
-                          for entry in root.findall("./versioning/versions/version")
+                          for entry in metadata.findall("./versioning/versions/version")
                           if entry.text and re.fullmatch(pattern, entry.text)
                       ]
 
-                      if not found:
+                      if not matches:
                           raise RuntimeError(f"No matching version found: {path}")
 
-                      return found[-1]
-
+                      return max(
+                          matches,
+                          key=lambda version: tuple(
+                              int(number) for number in re.findall(r"\d+", version)
+                          )
+                      )
                   except Exception:
                       if attempt == 4:
                           raise
                       time.sleep(3 * (attempt + 1))
 
-          yarn = latest(
+          yarn = latest_version(
               "net/fabricmc/yarn",
               r"1\.21\.11\+build\.\d+"
           )
-
-          loader = latest(
+          loader = latest_version(
               "net/fabricmc/fabric-loader",
               r"\d+\.\d+\.\d+"
           )
-
-          loom = latest(
+          loom = latest_version(
               "net/fabricmc/fabric-loom",
-              r"1\.14\.\d+"
+              r"1\.\d+\.\d+"
           )
 
-          def write(path, content):
+          def write_file(path, content):
               file = Path(path)
               file.parent.mkdir(parents=True, exist_ok=True)
               file.write_text(content.strip() + "\n", encoding="utf-8")
 
-          write("settings.gradle", """
+          write_file("settings.gradle", """
           pluginManagement {
               repositories {
                   maven { url = 'https://maven.fabricmc.net/' }
@@ -87,64 +95,80 @@ jobs:
           rootProject.name = 'flat-tools'
           """)
 
-          write("build.gradle", f"""
-          plugins {{
-              id 'fabric-loom' version '{loom}'
-          }}
+          build_gradle = """
+          plugins {
+              id 'fabric-loom' version '@LOOM@'
+          }
 
           version = '1.0.0'
           group = 'example.flattools'
 
-          base {{
+          base {
               archivesName = 'flat-tools'
-          }}
+          }
 
-          repositories {{
+          repositories {
+              maven { url = 'https://maven.fabricmc.net/' }
               mavenCentral()
-          }}
+          }
 
-          dependencies {{
+          loom {
+              mixin {
+                  defaultRefmapName = 'flattools.refmap.json'
+              }
+          }
+
+          dependencies {
               minecraft 'com.mojang:minecraft:1.21.11'
-              mappings 'net.fabricmc:yarn:{yarn}:v2'
-              modImplementation 'net.fabricmc:fabric-loader:{loader}'
-          }}
+              mappings 'net.fabricmc:yarn:@YARN@:v2'
+              modImplementation 'net.fabricmc:fabric-loader:@LOADER@'
+          }
 
-          java {{
+          java {
               toolchain.languageVersion = JavaLanguageVersion.of(21)
-          }}
+          }
 
-          tasks.withType(JavaCompile).configureEach {{
+          tasks.withType(JavaCompile).configureEach {
               options.encoding = 'UTF-8'
               options.release = 21
-          }}
-          """)
+          }
+          """
+          write_file(
+              "build.gradle",
+              build_gradle
+                  .replace("@LOOM@", loom)
+                  .replace("@YARN@", yarn)
+                  .replace("@LOADER@", loader)
+          )
 
-          write("src/main/resources/fabric.mod.json", """
+          write_file("src/main/resources/fabric.mod.json", """
           {
             "schemaVersion": 1,
             "id": "flattools",
             "version": "1.0.0",
-            "name": "Flat Tools",
-            "description": "Flat swords, pickaxes and axes with no first-person arm.",
+            "name": "Flat First-Person Tools",
+            "description": "Flattens first-person swords, pickaxes, and axes, hides the arm, and slows their swing animation.",
             "environment": "client",
             "mixins": [
               "flattools.mixins.json"
             ],
             "depends": {
               "fabricloader": ">=0.16.0",
-              "minecraft": "1.21.11",
+              "minecraft": "~1.21.11",
               "java": ">=21"
             }
           }
           """)
 
-          write("src/main/resources/flattools.mixins.json", """
+          write_file("src/main/resources/flattools.mixins.json", """
           {
             "required": true,
             "package": "example.flattools.mixin",
             "compatibilityLevel": "JAVA_21",
+            "refmap": "flattools.refmap.json",
             "client": [
-              "HeldItemRendererMixin"
+              "HeldItemRendererMixin",
+              "LivingEntityMixin"
             ],
             "injectors": {
               "defaultRequire": 1
@@ -152,111 +176,168 @@ jobs:
           }
           """)
 
-          write(
-              "src/main/java/example/flattools/mixin/HeldItemRendererMixin.java",
-              """
+          write_file("src/main/java/example/flattools/ToolCheck.java", """
+          package example.flattools;
+
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.item.ItemTags;
+
+          public final class ToolCheck {
+              private ToolCheck() {
+              }
+
+              public static boolean isSwordPickaxeOrAxe(ItemStack stack) {
+                  return stack != null
+                          && !stack.isEmpty()
+                          && (stack.isIn(ItemTags.SWORDS)
+                              || stack.isIn(ItemTags.PICKAXES)
+                              || stack.isIn(ItemTags.AXES));
+              }
+          }
+          """)
+
+          write_file("src/main/java/example/flattools/mixin/HeldItemRendererMixin.java", """
           package example.flattools.mixin;
 
+          import example.flattools.ToolCheck;
           import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.network.AbstractClientPlayerEntity;
+          import net.minecraft.client.render.VertexConsumerProvider;
           import net.minecraft.client.render.item.HeldItemRenderer;
-          import net.minecraft.item.AxeItem;
+          import net.minecraft.client.util.math.MatrixStack;
           import net.minecraft.item.ItemStack;
-          import net.minecraft.item.PickaxeItem;
-          import net.minecraft.item.SwordItem;
+          import net.minecraft.util.Hand;
           import org.spongepowered.asm.mixin.Mixin;
-          import org.spongepowered.asm.mixin.Unique;
           import org.spongepowered.asm.mixin.injection.At;
           import org.spongepowered.asm.mixin.injection.Inject;
-          import org.spongepowered.asm.mixin.injection.ModifyVariable;
           import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
           @Mixin(HeldItemRenderer.class)
           public abstract class HeldItemRendererMixin {
-              @Unique
-              private long flattools$swingStart = 0;
-
-              @Unique
-              private boolean flattools$wasSwinging = false;
-
-              @Inject(method = "renderArmHoldingItem", at = @At("HEAD"), cancellable = true)
-              private void flattools$hideArm(CallbackInfo ci) {
-                  ci.cancel();
+              @Inject(
+                  method = "renderFirstPersonItem",
+                  at = @At(
+                      value = "INVOKE",
+                      target = "Lnet/minecraft/client/render/item/ItemRenderer;renderItem",
+                      shift = At.Shift.BEFORE
+                  ),
+                  require = 0
+              )
+              private void flattools$flattenToolBeforeRender(
+                      AbstractClientPlayerEntity player,
+                      float tickProgress,
+                      float pitch,
+                      Hand hand,
+                      float swingProgress,
+                      ItemStack item,
+                      float equipProgress,
+                      MatrixStack matrices,
+                      VertexConsumerProvider vertexConsumers,
+                      int light,
+                      CallbackInfo ci
+              ) {
+                  if (ToolCheck.isSwordPickaxeOrAxe(item)) {
+                      matrices.push();
+                      matrices.scale(1.0F, 1.0F, 0.025F);
+                  }
               }
 
-              @ModifyVariable(
+              @Inject(
                   method = "renderFirstPersonItem",
-                  at = @At("HEAD"),
-                  argsOnly = true,
-                  ordinal = 2
+                  at = @At(
+                      value = "INVOKE",
+                      target = "Lnet/minecraft/client/render/item/ItemRenderer;renderItem",
+                      shift = At.Shift.AFTER
+                  ),
+                  require = 0
               )
-              private float flattools$slowSwing(float swingProgress) {
-                  var player = MinecraftClient.getInstance().player;
-                  if (player == null) {
-                      return swingProgress;
+              private void flattools$restoreMatrixAfterRender(
+                      AbstractClientPlayerEntity player,
+                      float tickProgress,
+                      float pitch,
+                      Hand hand,
+                      float swingProgress,
+                      ItemStack item,
+                      float equipProgress,
+                      MatrixStack matrices,
+                      VertexConsumerProvider vertexConsumers,
+                      int light,
+                      CallbackInfo ci
+              ) {
+                  if (ToolCheck.isSwordPickaxeOrAxe(item)) {
+                      matrices.pop();
                   }
+              }
 
-                  ItemStack stack = player.getMainHandStack();
-                  if (!(stack.getItem() instanceof SwordItem)
-                          && !(stack.getItem() instanceof PickaxeItem)
-                          && !(stack.getItem() instanceof AxeItem)) {
-                      return swingProgress;
+              @Inject(
+                  method = "renderArmHoldingItem",
+                  at = @At("HEAD"),
+                  cancellable = true,
+                  require = 0
+              )
+              private void flattools$hideArm(CallbackInfo ci) {
+                  MinecraftClient client = MinecraftClient.getInstance();
+
+                  if (client.player != null
+                          && (ToolCheck.isSwordPickaxeOrAxe(client.player.getMainHandStack())
+                              || ToolCheck.isSwordPickaxeOrAxe(client.player.getOffHandStack()))) {
+                      ci.cancel();
                   }
-
-                  long now = System.nanoTime();
-                  boolean swinging = swingProgress > 0.0f;
-
-                  if (swinging && !flattools$wasSwinging
-                          && now - flattools$swingStart > 700_000_000L) {
-                      flattools$swingStart = now;
-                  }
-
-                  flattools$wasSwinging = swinging;
-
-                  if (flattools$swingStart == 0) {
-                      return swingProgress;
-                  }
-
-                  float progress = (now - flattools$swingStart) / 700_000_000.0f;
-                  return progress < 1.0f ? Math.max(0.0f, progress) : 0.0f;
               }
           }
-          """
-          )
+          """)
 
-          materials = [
-              "wooden", "stone", "iron", "golden",
-              "diamond", "netherite", "copper"
-          ]
+          write_file("src/main/java/example/flattools/mixin/LivingEntityMixin.java", """
+          package example.flattools.mixin;
 
-          tools = ["sword", "pickaxe", "axe"]
+          import example.flattools.ToolCheck;
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.entity.LivingEntity;
+          import net.minecraft.entity.player.PlayerEntity;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
-          for material in materials:
-              for tool in tools:
-                  name = f"{material}_{tool}"
+          @Mixin(LivingEntity.class)
+          public abstract class LivingEntityMixin {
+              @Inject(
+                  method = "getHandSwingDuration",
+                  at = @At("RETURN"),
+                  cancellable = true,
+                  require = 0
+              )
+              private void flattools$slowToolSwing(CallbackInfoReturnable<Integer> cir) {
+                  Object self = this;
 
-                  model = {
-                      "parent": "minecraft:item/generated",
-                      "textures": {
-                          "layer0": f"minecraft:item/{name}"
-                      }
+                  if (!(self instanceof PlayerEntity player)) {
+                      return;
                   }
 
-                  write(
-                      f"src/main/resources/assets/minecraft/models/item/{name}.json",
-                      json.dumps(model, indent=2)
-                  )
+                  if (MinecraftClient.getInstance().player != player) {
+                      return;
+                  }
 
-          print(f"Yarn: {yarn}")
-          print(f"Fabric Loader: {loader}")
-          print(f"Fabric Loom: {loom}")
+                  if (ToolCheck.isSwordPickaxeOrAxe(player.getMainHandStack())
+                          || ToolCheck.isSwordPickaxeOrAxe(player.getOffHandStack())) {
+                      Integer duration = cir.getReturnValue();
+                      if (duration != null && duration > 0) {
+                          cir.setReturnValue(duration * 3);
+                      }
+                  }
+              }
+          }
+          """)
+
+          print(f"Using Yarn {yarn}, Fabric Loader {loader}, and Fabric Loom {loom}.")
           PY
 
       - name: Build mod
-        run: gradle build --no-daemon
+        run: gradle --no-daemon build
 
-      - name: Upload mod
+      - name: Upload mod JAR
         uses: actions/upload-artifact@v4
         with:
-          name: flat-tools-mod
+          name: flat-tools-fabric-1.21.11
           path: build/libs/*.jar
           if-no-files-found: error
