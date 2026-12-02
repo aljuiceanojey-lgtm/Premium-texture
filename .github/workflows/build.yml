@@ -3,7 +3,6 @@ name: Build Mob Auto Crystal
 on:
   workflow_dispatch:
   push:
-    branches: ["main", "master"]
 
 jobs:
   build:
@@ -31,52 +30,46 @@ jobs:
           import xml.etree.ElementTree as ET
           from pathlib import Path
 
-          def versions(path):
-              url = "https://maven.fabricmc.net/" + path + "/maven-metadata.xml"
+          def get_version(path, pattern):
+              url = f"https://maven.fabricmc.net/{path}/maven-metadata.xml"
               for attempt in range(5):
                   try:
                       with urllib.request.urlopen(url, timeout=30) as response:
                           root = ET.fromstring(response.read())
-                      return [
-                          element.text
-                          for element in root.findall("./versioning/versions/version")
-                          if element.text
+                      matches = [
+                          item.text
+                          for item in root.findall("./versioning/versions/version")
+                          if item.text and re.fullmatch(pattern, item.text)
                       ]
+                      if not matches:
+                          raise RuntimeError(f"No matching version for {path}")
+                      return matches[-1]
                   except Exception:
                       if attempt == 4:
                           raise
                       time.sleep(3 * (attempt + 1))
 
-          def last_matching(path, pattern):
-              matches = [
-                  version for version in versions(path)
-                  if re.fullmatch(pattern, version)
-              ]
-              if not matches:
-                  raise RuntimeError(f"No matching version found for {path}: {pattern}")
-              return matches[-1]
-
-          yarn = last_matching(
+          yarn = get_version(
               "net/fabricmc/yarn",
               r"1\.21\.11\+build\.\d+"
           )
-          loader = last_matching(
+          loader = get_version(
               "net/fabricmc/fabric-loader",
               r"\d+\.\d+\.\d+"
           )
-          fabric_api = last_matching(
+          api = get_version(
               "net/fabricmc/fabric-api/fabric-api",
               r"\d+\.\d+\.\d+\+1\.21\.11"
           )
-          loom = last_matching(
+          loom = get_version(
               "net/fabricmc/fabric-loom",
               r"1\.14\.\d+"
           )
 
           def write(path, content):
-              target = Path(path)
-              target.parent.mkdir(parents=True, exist_ok=True)
-              target.write_text(content.strip() + "\n", encoding="utf-8")
+              file = Path(path)
+              file.parent.mkdir(parents=True, exist_ok=True)
+              file.write_text(content.strip() + "\n", encoding="utf-8")
 
           write("settings.gradle", """
           pluginManagement {
@@ -109,12 +102,11 @@ jobs:
               minecraft 'com.mojang:minecraft:1.21.11'
               mappings 'net.fabricmc:yarn:{yarn}:v2'
               modImplementation 'net.fabricmc:fabric-loader:{loader}'
-              modImplementation 'net.fabricmc.fabric-api:fabric-api:{fabric_api}'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:{api}'
           }}
 
           java {{
               toolchain.languageVersion = JavaLanguageVersion.of(21)
-              withSourcesJar()
           }}
 
           tasks.withType(JavaCompile).configureEach {{
@@ -129,7 +121,6 @@ jobs:
             "id": "mobautocrystal",
             "version": "1.0.0",
             "name": "Mob Auto Crystal",
-            "description": "Automatically places and breaks crystals near mobs.",
             "environment": "client",
             "entrypoints": {
               "client": ["example.mobautocrystal.MobAutoCrystal"]
@@ -252,6 +243,7 @@ jobs:
                               BlockHitResult result = new BlockHitResult(
                                       hit, Direction.UP, base, false
                               );
+
                               client.interactionManager.interactBlock(player, hand, result);
                               player.swingHand(hand);
                               cooldown = 8;
@@ -265,7 +257,7 @@ jobs:
 
           print(f"Yarn: {yarn}")
           print(f"Fabric Loader: {loader}")
-          print(f"Fabric API: {fabric_api}")
+          print(f"Fabric API: {api}")
           print(f"Fabric Loom: {loom}")
           PY
 
@@ -276,7 +268,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mob-auto-crystal
-          path: |
-            build/libs/*.jar
-            !build/libs/*-sources.jar
+          path: build/libs/*.jar
           if-no-files-found: error
