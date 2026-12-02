@@ -1,4 +1,4 @@
-name: Build Flat Tools Mod
+name: Build Flat Tools
 
 on:
   workflow_dispatch:
@@ -12,21 +12,18 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Java 21
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.2.1'
 
-      - name: Generate mod project
+      - name: Generate mod
         shell: bash
         run: |
           set -euo pipefail
@@ -34,7 +31,6 @@ jobs:
           mkdir -p src/main/java/com/example/flattools
           mkdir -p src/main/resources
 
-          # Find the latest published Yarn mappings and Fabric Loader.
           python3 <<'PY'
           import urllib.request
           import xml.etree.ElementTree as ET
@@ -42,25 +38,44 @@ jobs:
           def versions(url):
               with urllib.request.urlopen(url) as response:
                   root = ET.parse(response).getroot()
-              return [node.text for node in root.findall("./versioning/versions/version")]
+              return [v.text for v in root.findall("./versioning/versions/version")]
 
-          yarn = versions("https://maven.fabricmc.net/net/fabricmc/yarn/maven-metadata.xml")
-          matching = [v for v in yarn if v.startswith("1.21.11+build.")]
-          if not matching:
+          yarn = versions(
+              "https://maven.fabricmc.net/net/fabricmc/yarn/maven-metadata.xml"
+          )
+          yarn = [v for v in yarn if v.startswith("1.21.11+build.")]
+          if not yarn:
               raise SystemExit("No Yarn mappings found for Minecraft 1.21.11")
-          yarn_version = max(matching, key=lambda v: int(v.rsplit(".", 1)[1]))
+          yarn_version = max(yarn, key=lambda v: int(v.rsplit(".", 1)[1]))
 
-          loader = versions("https://maven.fabricmc.net/net/fabricmc/fabric-loader/maven-metadata.xml")
-          stable = [v for v in loader if all(part.isdigit() for part in v.split("."))]
-          if not stable:
-              raise SystemExit("No stable Fabric Loader version found")
-          loader_version = max(stable, key=lambda v: tuple(map(int, v.split("."))))
+          loader = versions(
+              "https://maven.fabricmc.net/net/fabricmc/fabric-loader/maven-metadata.xml"
+          )
+          loader = [
+              v for v in loader
+              if all(part.isdigit() for part in v.split("."))
+          ]
+          if not loader:
+              raise SystemExit("No stable Fabric Loader found")
+          loader_version = max(
+              loader, key=lambda v: tuple(map(int, v.split(".")))
+          )
+
+          api = versions(
+              "https://maven.fabricmc.net/net/fabricmc/fabric-api/"
+              "fabric-api/maven-metadata.xml"
+          )
+          api = [v for v in api if v.endswith("+1.21.11")]
+          if not api:
+              raise SystemExit("No Fabric API found for Minecraft 1.21.11")
+          api_version = api[-1]
 
           with open("gradle.properties", "w") as f:
-              f.write(f"minecraft_version=1.21.11\n")
+              f.write("org.gradle.jvmargs=-Xmx2G\n")
+              f.write("minecraft_version=1.21.11\n")
               f.write(f"yarn_mappings={yarn_version}\n")
               f.write(f"loader_version={loader_version}\n")
-              f.write("org.gradle.jvmargs=-Xmx2G\n")
+              f.write(f"fabric_version={api_version}\n")
           PY
 
           cat > settings.gradle <<'EOF'
@@ -78,7 +93,7 @@ jobs:
               id 'fabric-loom' version '1.14-SNAPSHOT'
           }
 
-          version = '1.0.0'
+          version = '0.1.0'
           group = 'com.example.flattools'
 
           base {
@@ -93,6 +108,7 @@ jobs:
               minecraft "com.mojang:minecraft:${project.minecraft_version}"
               mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
               modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
           }
 
           tasks.withType(JavaCompile).configureEach {
@@ -109,17 +125,16 @@ jobs:
           {
             "schemaVersion": 1,
             "id": "flattools",
-            "version": "1.0.0",
+            "version": "0.1.0",
             "name": "Flat Tools",
-            "description": "First-person flat tools mod.",
+            "description": "Starter version with client-side night vision.",
             "environment": "client",
             "entrypoints": {
-              "client": [
-                "com.example.flattools.FlatTools"
-              ]
+              "client": ["com.example.flattools.FlatTools"]
             },
             "depends": {
               "fabricloader": ">=0.16.0",
+              "fabric-api": "*",
               "minecraft": "1.21.11",
               "java": ">=21"
             }
@@ -130,19 +145,43 @@ jobs:
           package com.example.flattools;
 
           import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.minecraft.entity.effect.StatusEffectInstance;
+          import net.minecraft.entity.effect.StatusEffects;
 
           public class FlatTools implements ClientModInitializer {
+              private int ticks = 0;
+
               @Override
               public void onInitializeClient() {
-                  System.out.println("Flat Tools loaded.");
+                  ClientTickEvents.END_CLIENT_TICK.register(client -> {
+                      if (client.player == null || client.world == null) {
+                          ticks = 0;
+                          return;
+                      }
+
+                      if (ticks-- <= 0) {
+                          ticks = 100;
+                          client.player.addStatusEffect(
+                              new StatusEffectInstance(
+                                  StatusEffects.NIGHT_VISION,
+                                  300,
+                                  0,
+                                  false,
+                                  false,
+                                  false
+                              )
+                          );
+                      }
+                  });
               }
           }
           EOF
 
-      - name: Build mod
+      - name: Build JAR
         run: gradle build --no-daemon
 
-      - name: Upload mod JAR
+      - name: Upload JAR
         uses: actions/upload-artifact@v4
         with:
           name: flat-tools-mod
