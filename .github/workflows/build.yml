@@ -1,4 +1,4 @@
-name: Build Mob Auto Crystal
+name: Build 2D Tools Mod
 
 on:
   workflow_dispatch:
@@ -20,48 +20,52 @@ jobs:
         with:
           gradle-version: "9.2.1"
 
-      - name: Generate mod
+      - name: Create mod files
         shell: bash
         run: |
           python3 <<'PY'
+          import json
           import re
           import time
           import urllib.request
           import xml.etree.ElementTree as ET
           from pathlib import Path
 
-          def get_version(path, pattern):
+          def latest(path, pattern):
               url = f"https://maven.fabricmc.net/{path}/maven-metadata.xml"
+
               for attempt in range(5):
                   try:
                       with urllib.request.urlopen(url, timeout=30) as response:
                           root = ET.fromstring(response.read())
-                      matches = [
-                          item.text
-                          for item in root.findall("./versioning/versions/version")
-                          if item.text and re.fullmatch(pattern, item.text)
+
+                      found = [
+                          entry.text
+                          for entry in root.findall("./versioning/versions/version")
+                          if entry.text and re.fullmatch(pattern, entry.text)
                       ]
-                      if not matches:
-                          raise RuntimeError(f"No matching version for {path}")
-                      return matches[-1]
+
+                      if not found:
+                          raise RuntimeError(f"No matching version found: {path}")
+
+                      return found[-1]
+
                   except Exception:
                       if attempt == 4:
                           raise
                       time.sleep(3 * (attempt + 1))
 
-          yarn = get_version(
+          yarn = latest(
               "net/fabricmc/yarn",
               r"1\.21\.11\+build\.\d+"
           )
-          loader = get_version(
+
+          loader = latest(
               "net/fabricmc/fabric-loader",
               r"\d+\.\d+\.\d+"
           )
-          api = get_version(
-              "net/fabricmc/fabric-api/fabric-api",
-              r"\d+\.\d+\.\d+\+1\.21\.11"
-          )
-          loom = get_version(
+
+          loom = latest(
               "net/fabricmc/fabric-loom",
               r"1\.14\.\d+"
           )
@@ -79,7 +83,8 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = 'mob-auto-crystal'
+
+          rootProject.name = 'flat-tools'
           """)
 
           write("build.gradle", f"""
@@ -88,10 +93,10 @@ jobs:
           }}
 
           version = '1.0.0'
-          group = 'example.mobautocrystal'
+          group = 'example.flattools'
 
           base {{
-              archivesName = 'mob-auto-crystal'
+              archivesName = 'flat-tools'
           }}
 
           repositories {{
@@ -102,7 +107,6 @@ jobs:
               minecraft 'com.mojang:minecraft:1.21.11'
               mappings 'net.fabricmc:yarn:{yarn}:v2'
               modImplementation 'net.fabricmc:fabric-loader:{loader}'
-              modImplementation 'net.fabricmc.fabric-api:fabric-api:{api}'
           }}
 
           java {{
@@ -118,155 +122,141 @@ jobs:
           write("src/main/resources/fabric.mod.json", """
           {
             "schemaVersion": 1,
-            "id": "mobautocrystal",
+            "id": "flattools",
             "version": "1.0.0",
-            "name": "Mob Auto Crystal",
+            "name": "Flat Tools",
+            "description": "Flat swords, pickaxes and axes with no first-person arm.",
             "environment": "client",
-            "entrypoints": {
-              "client": ["example.mobautocrystal.MobAutoCrystal"]
-            },
+            "mixins": [
+              "flattools.mixins.json"
+            ],
             "depends": {
               "fabricloader": ">=0.16.0",
-              "fabric-api": "*",
               "minecraft": "1.21.11",
               "java": ">=21"
             }
           }
           """)
 
-          write("src/main/java/example/mobautocrystal/MobAutoCrystal.java", """
-          package example.mobautocrystal;
-
-          import net.fabricmc.api.ClientModInitializer;
-          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
-          import net.minecraft.block.Blocks;
-          import net.minecraft.client.MinecraftClient;
-          import net.minecraft.entity.decoration.EndCrystalEntity;
-          import net.minecraft.entity.mob.MobEntity;
-          import net.minecraft.item.Items;
-          import net.minecraft.util.Hand;
-          import net.minecraft.util.hit.BlockHitResult;
-          import net.minecraft.util.math.BlockPos;
-          import net.minecraft.util.math.Box;
-          import net.minecraft.util.math.Direction;
-          import net.minecraft.util.math.Vec3d;
-
-          public class MobAutoCrystal implements ClientModInitializer {
-              private int cooldown = 0;
-
-              @Override
-              public void onInitializeClient() {
-                  ClientTickEvents.END_CLIENT_TICK.register(this::tick);
-              }
-
-              private void tick(MinecraftClient client) {
-                  if (client.player == null || client.world == null
-                          || client.interactionManager == null) {
-                      return;
-                  }
-
-                  if (cooldown > 0) {
-                      cooldown--;
-                      return;
-                  }
-
-                  var player = client.player;
-                  var world = client.world;
-
-                  MobEntity target = null;
-                  double bestDistance = 36.0;
-
-                  for (MobEntity mob : world.getEntitiesByClass(
-                          MobEntity.class,
-                          player.getBoundingBox().expand(6.0),
-                          entity -> entity.isAlive() && !entity.isRemoved()
-                  )) {
-                      double distance = player.squaredDistanceTo(mob);
-                      if (distance < bestDistance) {
-                          bestDistance = distance;
-                          target = mob;
-                      }
-                  }
-
-                  if (target == null) {
-                      return;
-                  }
-
-                  for (EndCrystalEntity crystal : world.getEntitiesByClass(
-                          EndCrystalEntity.class,
-                          target.getBoundingBox().expand(3.0),
-                          entity -> entity.isAlive() && !entity.isRemoved()
-                  )) {
-                      if (player.squaredDistanceTo(crystal) <= 36.0) {
-                          client.interactionManager.attackEntity(player, crystal);
-                          player.swingHand(Hand.MAIN_HAND);
-                          cooldown = 8;
-                          return;
-                      }
-                  }
-
-                  Hand hand;
-                  if (player.getMainHandStack().isOf(Items.END_CRYSTAL)) {
-                      hand = Hand.MAIN_HAND;
-                  } else if (player.getOffHandStack().isOf(Items.END_CRYSTAL)) {
-                      hand = Hand.OFF_HAND;
-                  } else {
-                      return;
-                  }
-
-                  BlockPos center = target.getBlockPos();
-
-                  for (int y = -2; y <= 0; y++) {
-                      for (int x = -2; x <= 2; x++) {
-                          for (int z = -2; z <= 2; z++) {
-                              BlockPos base = center.add(x, y, z);
-
-                              if (!world.getBlockState(base).isOf(Blocks.OBSIDIAN)
-                                      && !world.getBlockState(base).isOf(Blocks.BEDROCK)) {
-                                  continue;
-                              }
-
-                              if (!world.isAir(base.up()) || !world.isAir(base.up(2))) {
-                                  continue;
-                              }
-
-                              Vec3d hit = Vec3d.ofCenter(base).add(0, 0.5, 0);
-                              if (player.getEyePos().squaredDistanceTo(hit) > 25.0) {
-                                  continue;
-                              }
-
-                              Box crystalSpace = new Box(base.up()).stretch(0, 1, 0);
-                              if (!world.getOtherEntities(null, crystalSpace).isEmpty()) {
-                                  continue;
-                              }
-
-                              BlockHitResult result = new BlockHitResult(
-                                      hit, Direction.UP, base, false
-                              );
-
-                              client.interactionManager.interactBlock(player, hand, result);
-                              player.swingHand(hand);
-                              cooldown = 8;
-                              return;
-                          }
-                      }
-                  }
-              }
+          write("src/main/resources/flattools.mixins.json", """
+          {
+            "required": true,
+            "package": "example.flattools.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": [
+              "HeldItemRendererMixin"
+            ],
+            "injectors": {
+              "defaultRequire": 1
+            }
           }
           """)
 
+          write(
+              "src/main/java/example/flattools/mixin/HeldItemRendererMixin.java",
+              """
+          package example.flattools.mixin;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.render.item.HeldItemRenderer;
+          import net.minecraft.item.AxeItem;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.item.PickaxeItem;
+          import net.minecraft.item.SwordItem;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.Unique;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.ModifyVariable;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+          @Mixin(HeldItemRenderer.class)
+          public abstract class HeldItemRendererMixin {
+              @Unique
+              private long flattools$swingStart = 0;
+
+              @Unique
+              private boolean flattools$wasSwinging = false;
+
+              @Inject(method = "renderArmHoldingItem", at = @At("HEAD"), cancellable = true)
+              private void flattools$hideArm(CallbackInfo ci) {
+                  ci.cancel();
+              }
+
+              @ModifyVariable(
+                  method = "renderFirstPersonItem",
+                  at = @At("HEAD"),
+                  argsOnly = true,
+                  ordinal = 2
+              )
+              private float flattools$slowSwing(float swingProgress) {
+                  var player = MinecraftClient.getInstance().player;
+                  if (player == null) {
+                      return swingProgress;
+                  }
+
+                  ItemStack stack = player.getMainHandStack();
+                  if (!(stack.getItem() instanceof SwordItem)
+                          && !(stack.getItem() instanceof PickaxeItem)
+                          && !(stack.getItem() instanceof AxeItem)) {
+                      return swingProgress;
+                  }
+
+                  long now = System.nanoTime();
+                  boolean swinging = swingProgress > 0.0f;
+
+                  if (swinging && !flattools$wasSwinging
+                          && now - flattools$swingStart > 700_000_000L) {
+                      flattools$swingStart = now;
+                  }
+
+                  flattools$wasSwinging = swinging;
+
+                  if (flattools$swingStart == 0) {
+                      return swingProgress;
+                  }
+
+                  float progress = (now - flattools$swingStart) / 700_000_000.0f;
+                  return progress < 1.0f ? Math.max(0.0f, progress) : 0.0f;
+              }
+          }
+          """
+          )
+
+          materials = [
+              "wooden", "stone", "iron", "golden",
+              "diamond", "netherite", "copper"
+          ]
+
+          tools = ["sword", "pickaxe", "axe"]
+
+          for material in materials:
+              for tool in tools:
+                  name = f"{material}_{tool}"
+
+                  model = {
+                      "parent": "minecraft:item/generated",
+                      "textures": {
+                          "layer0": f"minecraft:item/{name}"
+                      }
+                  }
+
+                  write(
+                      f"src/main/resources/assets/minecraft/models/item/{name}.json",
+                      json.dumps(model, indent=2)
+                  )
+
           print(f"Yarn: {yarn}")
           print(f"Fabric Loader: {loader}")
-          print(f"Fabric API: {api}")
           print(f"Fabric Loom: {loom}")
           PY
 
       - name: Build mod
         run: gradle build --no-daemon
 
-      - name: Upload mod JAR
+      - name: Upload mod
         uses: actions/upload-artifact@v4
         with:
-          name: mob-auto-crystal
+          name: flat-tools-mod
           path: build/libs/*.jar
           if-no-files-found: error
